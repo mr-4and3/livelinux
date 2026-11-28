@@ -344,9 +344,10 @@ On Debian-based distributions using `apt-get` (including Debian, Ubuntu, Linux M
 
 ```bash
 ./configure.sh
+. "$HOME/.cargo/env"
 ```
 
-Build and launch the application from the repository root:
+The configure script cannot change the `PATH` of its calling shell. The command above loads Rustup's Cargo path into the current terminal; new shells normally load it from the shell profile automatically. Then build and launch the application from the repository root:
 
 ```bash
 cargo build --manifest-path safe-stick/Cargo.toml
@@ -355,20 +356,18 @@ cargo run --manifest-path safe-stick/Cargo.toml
 
 The build embeds Git-tracked files from `scripts/`; keep the scripts tracked by Git for them to be included. When the application starts, it unpacks the embedded scripts into a temporary directory so they can use their relative files.
 
-To create and run a locally unpackable release bundle:
+To create a portable x86_64 AppImage and the unpackable release archive:
 
 ```bash
 make release-bundle
-tar -xzf dist/safe-stick-release.tar.gz
-cd safe-stick
-./safe-stick
+./dist/safe-stick-0.2.0-x86_64.AppImage
 ```
 
-The bundle includes the executable, tracked `scripts/` files, `README.md`, and `License.txt`. Creating it requires the `main` branch and a clean Git working tree.
+The release command builds in a Rocky Linux 8 container (glibc 2.28), bundles application libraries into the AppImage, and also creates `dist/safe-stick-<version>.tar.gz`. This baseline supports x86_64 Linux systems with glibc 2.28 or newer, including MX Linux 23, Arch Linux, and RHEL 8 or newer; it cannot guarantee compatibility with every Linux distribution or systems with older glibc. The host still needs a compatible desktop and graphics stack. Docker access (directly or through `sudo -A`) and network access are required. Creating the release requires the `main` branch and a clean Git working tree.
 
 ### ISO tab
 
-The ISO tab contains fields for the source ISO, output ISO, work directory, customization script, and password script. Use **Browse...** to choose files or a directory. The embedded customization and password scripts are selected by default; alternative script paths can be entered when needed. Settings are saved in `~/.config/safe-stick/config.json` when the application exits.
+The ISO tab contains fields for the source ISO, output ISO, work directory, customization script, and password script. Use **Browse...** to choose files or a directory. For **Custom ISO**, Browse opens a save dialog: select an existing ISO or enter a new filename; the `.iso` extension is applied automatically if needed. The embedded customization and password scripts are selected by default; alternative script paths can be entered when needed. Settings are saved in `~/.config/safe-stick/config.json` when the application exits.
 
 The available actions are:
 
@@ -397,7 +396,7 @@ Currently, **Make USB** passes the selected device to the script but does not pa
 
 ### Terminal and application settings
 
-The terminal at the bottom displays command output and supports interactive commands and prompts. Use **Interrupt** to stop a running action, **Clear** to clear the terminal, and the terminal session selector to switch between sessions. Copy and paste controls are provided for terminal text. Only one workflow action runs at a time.
+The terminal at the bottom displays command output and supports interactive commands and prompts. Use the mouse wheel over the terminal to navigate its scrollback. Use **Interrupt** to stop a running action, **Clear** to clear the terminal, and the terminal session selector to switch between sessions. Copy and paste controls are provided for terminal text. The **Log** tab replaces the terminal with a full-height, scrollable list of commands started by action buttons, including USB device refresh, during the current application run. Long commands wrap to the available width. Only one workflow action runs at a time.
 
 The **About** tab displays the application version. **Install** checks and installs the host packages required by the shell workflows; it may request administrator authorization and add the user to the `kvm` group. If the group membership changes, log out and back in for it to take effect. **Default** resets the GUI settings to their initial values.
 

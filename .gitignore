@@ -9,3 +9,5 @@ sh_ext_mx/download/*
 *.log
 safe-stick/target/
 dist/
+*.qcow2
+shared

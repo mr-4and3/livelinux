@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Safe Stick
+Exec=safe-stick
+Icon=safe-stick
+Categories=System;
+Terminal=false

@@ -38,7 +38,15 @@ impl Default for ConsoleState {
 enum TopTab {
     Iso,
     Usb,
+    Log,
     About,
+}
+
+#[derive(Clone, Copy)]
+enum PathPickerKind {
+    ExistingFile,
+    Directory,
+    SaveIso,
 }
 
 // Main application struct for the shell GUI
@@ -71,6 +79,7 @@ pub struct ShellGuiApp {
     console: Arc<Mutex<ConsoleState>>,
     terminal_sessions: Vec<TerminalSession>,
     selected_terminal_id: Option<u64>,
+    command_log: Vec<String>,
 
     // Infos states
     path_to_iso_info: String,
@@ -97,6 +106,10 @@ pub struct ShellGuiApp {
 
 // Implement methods for the ShellGuiApp,
 impl ShellGuiApp {
+    fn log_command(&mut self, command: &str) {
+        self.command_log.push(format!("$ {command}"));
+    }
+
     // Constructor to create a new instance of ShellGuiApp with the provided script manager and configuration
     pub fn new(script_manager: Arc<EmbeddedScriptManager>, config: ConfigManager) -> Self {
         let (install_required, install_info) = match script_manager.check_required_packages() {
@@ -124,6 +137,7 @@ impl ShellGuiApp {
             console: Arc::new(Mutex::new(ConsoleState::default())),
             terminal_sessions: Vec::new(),
             selected_terminal_id: None,
+            command_log: Vec::new(),
 
             path_to_iso_info: String::new(),
             work_directory_info: String::new(),
@@ -152,6 +166,7 @@ impl ShellGuiApp {
     }
 
     fn refresh_usb_sticks(&mut self) {
+        self.log_command("st-usb.sh list-sticks");
         match self.script_manager.list_usb_sticks() {
             Ok(sticks) => {
                 self.usb_device_info = if sticks.is_empty() {
@@ -365,6 +380,8 @@ impl ShellGuiApp {
                 return;
             }
         };
+
+        self.log_command(display);
 
         match self.console.lock() {
             Ok(mut console) => {
@@ -891,6 +908,16 @@ impl ShellGuiApp {
             ]);
         }
 
+        if !self.path_custom_iso.is_empty() {
+            args.extend([
+                "--iso".to_owned(),
+                self.path_custom_iso.clone(),
+            ]);
+        }
+        else {
+            return Err("Path to custom ISO is empty.".to_string());
+        }
+
         args.push("update-linux".to_owned());
 
         let display = std::iter::once("st-usb.sh".to_owned())
@@ -1068,7 +1095,7 @@ impl ShellGuiApp {
                 Err(_) => "Customized ISO not found.".to_string(),
             }
         };
-        self.path_to_iso_info.is_empty()
+        self.custom_iso_info.is_empty()
     }
 
 
@@ -1116,7 +1143,7 @@ impl eframe::App for ShellGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let (process_active, active_function) = self.process_status();
 
-        if matches!(self.current_tab, TopTab::About) {
+        if matches!(self.current_tab, TopTab::About | TopTab::Log) {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
@@ -1132,6 +1159,12 @@ impl eframe::App for ShellGuiApp {
                         self.current_tab = TopTab::Usb;
                     }
                     if ui
+                        .selectable_label(matches!(self.current_tab, TopTab::Log), "Log")
+                        .clicked()
+                    {
+                        self.current_tab = TopTab::Log;
+                    }
+                    if ui
                         .selectable_label(matches!(self.current_tab, TopTab::About), "About")
                         .clicked()
                     {
@@ -1139,31 +1172,63 @@ impl eframe::App for ShellGuiApp {
                     }
                 });
                 ui.separator();
-                ui.heading("Safe Stick");
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
-                let install_enabled = self.install_required && !process_active;
-                let install_hover_text = if process_active {
-                    "Another process is currently running.".to_string()
-                } else {
-                    self.install_info.clone()
-                };
-                let install_button = ui
-                    .add_enabled(install_enabled, egui::Button::new("Install"))
-                    .on_disabled_hover_text(install_hover_text);
-                if install_button.clicked() {
-                    if let Err(error) = self.install_function(ctx) {
-                        self.append_output(&format!("\r\n{error}\r\n"));
+
+                match self.current_tab {
+                    TopTab::About => {
+                        ui.heading("Safe Stick");
+                        ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                        let install_enabled = self.install_required && !process_active;
+                        let install_hover_text = if process_active {
+                            "Another process is currently running.".to_string()
+                        } else {
+                            self.install_info.clone()
+                        };
+                        let install_button = ui
+                            .add_enabled(install_enabled, egui::Button::new("Install"))
+                            .on_disabled_hover_text(install_hover_text);
+                        if install_button.clicked() {
+                            if let Err(error) = self.install_function(ctx) {
+                                self.append_output(&format!("\r\n{error}\r\n"));
+                            }
+                            self.current_tab = TopTab::Iso;
+                        }
+                        if ui
+                            .add_enabled(!process_active, egui::Button::new("Default"))
+                            .clicked()
+                        {
+                            self.reset_config_to_defaults();
+                        }
+                        if let Some(message) = &self.config_message {
+                            ui.label(message);
+                        }
                     }
-                    self.current_tab = TopTab::Iso;
-                }
-                if ui
-                    .add_enabled(!process_active, egui::Button::new("Default"))
-                    .clicked()
-                {
-                    self.reset_config_to_defaults();
-                }
-                if let Some(message) = &self.config_message {
-                    ui.label(message);
+                    TopTab::Log => {
+                        ui.heading("Command log");
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.command_log.is_empty() {
+                                    ui.label(
+                                        "No commands have been started from the action buttons yet.",
+                                    );
+                                } else {
+                                    for (index, command) in self.command_log.iter().enumerate() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{}. {command}",
+                                                    index + 1
+                                                ))
+                                                .monospace(),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                }
+                            });
+                    }
+                    TopTab::Iso | TopTab::Usb => {}
                 }
             });
             return;
@@ -1188,6 +1253,12 @@ impl eframe::App for ShellGuiApp {
                         self.current_tab = TopTab::Usb;
                     }
                     if ui
+                        .selectable_label(matches!(self.current_tab, TopTab::Log), "Log")
+                        .clicked()
+                    {
+                        self.current_tab = TopTab::Log;
+                    }
+                    if ui
                         .selectable_label(matches!(self.current_tab, TopTab::About), "About")
                         .clicked()
                     {
@@ -1206,38 +1277,39 @@ impl eframe::App for ShellGuiApp {
                                 .spacing([40.0, 10.0])
                                 .show(ui, |ui| {
                                     path_input(
-                                        ui, "Path to ISO:", 
-                                        &mut self.path_to_iso, 
-                                        false, 
-                                        self.path_to_iso_info.clone().as_str()
+                                        ui,
+                                        "Path to ISO:",
+                                        &mut self.path_to_iso,
+                                        PathPickerKind::ExistingFile,
+                                        self.path_to_iso_info.clone().as_str(),
                                     );
                                     path_input(
                                         ui,
                                         "Custom ISO:",
                                         &mut self.path_custom_iso,
-                                        false,
+                                        PathPickerKind::SaveIso,
                                         self.custom_iso_info.clone().as_str(),
                                     );
                                     path_input(
                                         ui,
                                         "Work Directory:",
                                         &mut self.work_directory,
-                                        true,
-                                        self.work_directory_info.clone().as_str()
+                                        PathPickerKind::Directory,
+                                        self.work_directory_info.clone().as_str(),
                                     );
                                     path_input(
                                         ui,
                                         "Customize Script:",
                                         &mut self.customize_script,
-                                        false,
-                                        self.customize_script_path_info.clone().as_str()
+                                        PathPickerKind::ExistingFile,
+                                        self.customize_script_path_info.clone().as_str(),
                                     );
                                     path_input(
                                         ui,
                                         "Password Script:",
                                         &mut self.password_script,
-                                        false,
-                                        self.password_script_path_info.clone().as_str()
+                                        PathPickerKind::ExistingFile,
+                                        self.password_script_path_info.clone().as_str(),
                                     );
                                 });
 
@@ -1470,6 +1542,7 @@ impl eframe::App for ShellGuiApp {
                             }
                         });
                     }
+                    TopTab::Log => {}
                     TopTab::About => {}
                 }
             });
@@ -1610,11 +1683,13 @@ fn is_usb_device_detected(device: &str, sticks: &[UsbStick]) -> bool {
 }
 
 // Helper function to create a labeled path input field with a "Browse..." button
-fn path_input(ui: &mut egui::Ui, 
-    label: &str, 
-    value: &mut String, 
-    directory: bool,
-    info_text: &str) {
+fn path_input(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    picker_kind: PathPickerKind,
+    info_text: &str,
+) {
     ui.label(label);
     ui.horizontal(|ui| {
         let response = ui.text_edit_singleline(value);
@@ -1623,7 +1698,8 @@ fn path_input(ui: &mut egui::Ui,
         }
         if ui.button("Browse...").clicked() {
             let current_path = Path::new(value);
-            let initial_directory = if directory && current_path.is_dir() {
+            let is_directory = matches!(picker_kind, PathPickerKind::Directory);
+            let initial_directory = if is_directory && current_path.is_dir() {
                 Some(current_path)
             } else {
                 current_path.parent().filter(|path| path.is_dir())
@@ -1633,10 +1709,21 @@ fn path_input(ui: &mut egui::Ui,
                 None => rfd::FileDialog::new(),
             };
 
-            let selected_path = if directory {
-                dialog.pick_folder()
-            } else {
-                dialog.pick_file()
+            let selected_path = match picker_kind {
+                PathPickerKind::Directory => dialog.pick_folder(),
+                PathPickerKind::ExistingFile => dialog.pick_file(),
+                PathPickerKind::SaveIso => {
+                    let file_name = current_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("custom.iso");
+                    dialog
+                        .add_filter("ISO images", &["iso"])
+                        .set_file_name(file_name)
+                        .set_title("Select or create an ISO file")
+                        .save_file()
+                        .map(ensure_iso_extension)
+                }
             };
             if let Some(selected_path) = selected_path {
                 *value = selected_path.display().to_string();
@@ -1645,6 +1732,17 @@ fn path_input(ui: &mut egui::Ui,
         ui.label(info_text);
     });
     ui.end_row();
+}
+
+fn ensure_iso_extension(mut path: PathBuf) -> PathBuf {
+    let has_iso_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("iso"));
+    if !has_iso_extension {
+        path.set_extension("iso");
+    }
+    path
 }
 
 fn interrupt_button(
@@ -1699,6 +1797,22 @@ mod tests {
         assert!(!is_custom_script("  embedded_script  "));
         assert!(!is_custom_script(""));
         assert!(is_custom_script("/tmp/customize.sh"));
+    }
+
+    #[test]
+    fn save_iso_path_has_iso_extension() {
+        assert_eq!(
+            ensure_iso_extension(PathBuf::from("/tmp/custom-image")),
+            PathBuf::from("/tmp/custom-image.iso")
+        );
+        assert_eq!(
+            ensure_iso_extension(PathBuf::from("/tmp/custom-image.ISO")),
+            PathBuf::from("/tmp/custom-image.ISO")
+        );
+        assert_eq!(
+            ensure_iso_extension(PathBuf::from("/tmp/custom-image.txt")),
+            PathBuf::from("/tmp/custom-image.iso")
+        );
     }
 
     #[test]
