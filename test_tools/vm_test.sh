@@ -4,30 +4,26 @@ usage() {
     cat <<EOF
 Usage: $0 [OPTIONS]
 
+commands:
+  list-sticks           List available USB sticks and their IDs and exit
+
 Options:
   --iso <path>          Path to the Linux ISO
   --disk <path>         Path to the QEMU disk image
   --size <size>         Size of the new disk image
   --ram <size>          VM RAM size
   --cores <number>      Number of VM CPU cores
-<<<<<<< HEAD
-=======
   --shared-dir <path>   Host directory shared with the guest (default: ./shared)
->>>>>>> 0a71c22 (Bugfixes for release)
   --usb-vendor <id>     USB vendor ID (for example 0781 or 0x0781)
   --usb-product <id>    USB product ID (for example 5567 or 0x5567)
   -h, --help            Show this help
 
 Example:
-<<<<<<< HEAD
-  $0 --iso /path/to/mx-linux.iso --disk mx-linux.qcow2 --size 20G --ram 4G --cores 4 --usb-vendor 0781 --usb-product 5567
-=======
   $0 --iso /path/to/mx-linux.iso --shared-dir ./shared --usb-vendor 0781 --usb-product 5567
 
 In the guest, mount the shared directory with:
   sudo mkdir -p /mnt/host-share
   sudo mount -t 9p -o trans=virtio,version=9p2000.L hostshare /mnt/host-share
->>>>>>> 0a71c22 (Bugfixes for release)
 EOF
 }
 
@@ -40,19 +36,12 @@ main() {
     DISK_SIZE="20G"
     RAM="4G"
     CORES="4"
-<<<<<<< HEAD
-
-    # USB-IDs aus 'lsusb' (Format: 0x1234)
-    USB_VENDOR="0x0781"
-    USB_PRODUCT="0x5567"
-=======
     SHARED_DIR="./shared"
 
     # USB-IDs aus 'lsusb' (Format: 0x1234)
     USB_VENDOR=""
     USB_PRODUCT=""
     use_usb=false
->>>>>>> 0a71c22 (Bugfixes for release)
 
     # Read arguments for ISO path, disk size, RAM, and cores if provided
     while [[ $# -gt 0 ]]; do
@@ -85,15 +74,16 @@ main() {
                 CORES="$2"
                 shift 2
                 ;;
-<<<<<<< HEAD
-=======
             --shared-dir)
                 SHARED_DIR="$2"
                 shift 2
                 ;;
->>>>>>> 0a71c22 (Bugfixes for release)
             -h|--help)
                 usage
+                exit 0
+                ;;
+            list-sticks)
+                list_sticks
                 exit 0
                 ;;
             *)
@@ -114,15 +104,6 @@ main() {
         fi
     fi
 
-<<<<<<< HEAD
-    # check if USB device is connected
-    USB_VENDOR_HEX=${USB_VENDOR#0x}
-    USB_PRODUCT_HEX=${USB_PRODUCT#0x}
-    if ! lsusb | grep -qi "$USB_VENDOR_HEX:$USB_PRODUCT_HEX"; then
-        echo "Error: USB device with Vendor ID $USB_VENDOR and Product ID $USB_PRODUCT not found. Please connect the device and try again."
-        list_sticks
-        exit 1
-=======
     # check if usbstick is requested and if yes check if it is connected
     USB_VENDOR_HEX=${USB_VENDOR#0x}
     USB_PRODUCT_HEX=${USB_PRODUCT#0x}
@@ -135,7 +116,6 @@ main() {
             echo "Using USB device with Vendor ID $USB_VENDOR and Product ID $USB_PRODUCT"
             use_usb=true
         fi
->>>>>>> 0a71c22 (Bugfixes for release)
     fi
 
     # ---------------------
@@ -146,8 +126,6 @@ main() {
         qemu-img create -f qcow2 "$DISK_IMG" "$DISK_SIZE"
     fi
 
-<<<<<<< HEAD
-=======
     # 2. Create Shared Directory
     if ! mkdir -p "$SHARED_DIR"; then
         echo "Error: Could not create shared directory: $SHARED_DIR" >&2
@@ -168,7 +146,6 @@ main() {
     echo "sudo apt update"
     echo "sudo apt install spice-vdagent"
 
->>>>>>> 0a71c22 (Bugfixes for release)
     QEMU_ARGS=(
         -enable-kvm \
         -m "$RAM" \
@@ -180,15 +157,11 @@ main() {
         -boot d \
         -usb \
         -device qemu-xhci \
-<<<<<<< HEAD
-        -device usb-host,vendorid="$USB_VENDOR",productid="$USB_PRODUCT" \
-=======
         -device usb-tablet \
         -virtfs "local,path=$SHARED_DIR,mount_tag=hostshare,security_model=mapped-xattr,id=hostshare" \
         -device virtio-serial-pci \
         -chardev qemu-vdagent,id=vdagent,clipboard=on,mouse=off \
         -device virtserialport,chardev=vdagent,name=com.redhat.spice.0 \
->>>>>>> 0a71c22 (Bugfixes for release)
         -netdev user,id=net0 \
         -device virtio-net-pci,netdev=net0
     )
@@ -197,13 +170,10 @@ main() {
         QEMU_ARGS+=(-cdrom "$ISO_PATH")
     fi
 
-<<<<<<< HEAD
-=======
     if [ "$use_usb" = true ]; then
-        QEMU_ARGS+=(-device usb-host,hostvendor="$USB_VENDOR_HEX",hostproduct="$USB_PRODUCT_HEX")
+        QEMU_ARGS+=(-device "usb-host,vendorid=0x${USB_VENDOR_HEX},productid=0x${USB_PRODUCT_HEX}")
     fi
 
->>>>>>> 0a71c22 (Bugfixes for release)
     # 2. VM starten (benötigt sudo für direkten USB-Zugriff)
     echo "Starte MX Linux VM..."
     exec qemu-system-x86_64 "${QEMU_ARGS[@]}"

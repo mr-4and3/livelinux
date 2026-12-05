@@ -32,7 +32,7 @@ release-bundle_check_docker:
 		exit 1; \
 	fi 
 
-release-bundle: release-bundle_check_git release-bundle_check_docker
+release-bundle: release-bundle_check_docker
 	@set -eu; \
 	if docker info >/dev/null 2>&1; then \
 		docker_cmd() { docker "$$@"; }; \
@@ -41,22 +41,6 @@ release-bundle: release-bundle_check_git release-bundle_check_docker
 		docker_cmd() { sudo -A docker "$$@"; }; \
 	fi; \
 	bundle_dir="$$(mktemp -d)"; \
-<<<<<<< HEAD
-	trap 'rm -rf "$$bundle_dir"' EXIT; \
-	version="$$(sed -n 's/^version = "\([^"]*\)"/\1/p' safe-stick/Cargo.toml)"; \
-	if [ -z "$$version" ]; then \
-		echo "Could not read the Safe Stick version from safe-stick/Cargo.toml." >&2; \
-		exit 1; \
-	fi; \
-	archive="dist/safe-stick-$$version.tar.gz"; \
-	mkdir -p "$$bundle_dir/safe-stick"; \
-	install -m 0755 safe-stick/target/release/safe-stick "$$bundle_dir/safe-stick/safe-stick"; \
-	cp README.md License.txt "$$bundle_dir/safe-stick/"; \
-	git ls-files -z -- scripts | tar --null -T - -cf - | tar -xf - -C "$$bundle_dir/safe-stick"; \
-	mkdir -p dist; \
-	tar -czf "$$archive" -C "$$bundle_dir" safe-stick; \
-	echo "Created $$archive"
-=======
 	container_id=""; \
 	trap 'if [ -n "$$container_id" ]; then docker_cmd rm -f "$$container_id" >/dev/null 2>&1 || true; fi; rm -rf "$$bundle_dir"' EXIT; \
 	docker_cmd build -f safe-stick/Dockerfile.release -t safe-stick-release-builder safe-stick; \
@@ -75,4 +59,3 @@ release-bundle: release-bundle_check_git release-bundle_check_docker
 	cp "$$bundle_dir"/* dist/; \
 	printf 'Created release artifacts in dist/:\n'; \
 	find dist -maxdepth 1 -type f -name 'safe-stick-*' -printf '  %f\n'
->>>>>>> 0a71c22 (Bugfixes for release)
