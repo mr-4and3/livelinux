@@ -35,7 +35,12 @@ fn load_config() -> Result<ConfigManager, Box<dyn std::error::Error>> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let native_options = eframe::NativeOptions::default();
+    let native_options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 900.0])
+            .with_min_inner_size([960.0, 720.0]),
+        ..Default::default()
+    };
 
     // Initialisiere the script manager
     let script_manager = Arc::new(EmbeddedScriptManager::init()?);

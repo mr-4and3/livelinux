@@ -219,6 +219,7 @@ impl ShellGuiApp {
                     self.usb_device_info = "No USB block devices found. Check the terminal output; a device attached to a VM or claimed by another process is not available to the host."
                         .to_string();
                 } else {
+                    select_unambiguous_usb_device(&mut self.usb_device, &self.usb_sticks);
                     self.check_selected_usb_stick();
                 }
             }
@@ -1766,6 +1767,14 @@ fn is_usb_device_detected(device: &str, sticks: &[UsbStick]) -> bool {
     sticks.iter().any(|stick| stick.path == device)
 }
 
+fn select_unambiguous_usb_device(device: &mut String, sticks: &[UsbStick]) {
+    if !is_usb_device_detected(device, sticks)
+        && let [stick] = sticks
+    {
+        *device = stick.path.clone();
+    }
+}
+
 // Helper function to create a labeled path input field with a "Browse..." button
 fn path_input(
     ui: &mut egui::Ui,
@@ -1909,6 +1918,33 @@ mod tests {
         assert!(is_usb_device_detected("/dev/sdb", &sticks));
         assert!(!is_usb_device_detected("/dev/sdc", &sticks));
         assert!(!is_usb_device_detected("/dev/sdb", &[]));
+    }
+
+    #[test]
+    fn refresh_selects_a_device_only_when_the_choice_is_unambiguous() {
+        let single_stick = vec![UsbStick {
+            path: "/dev/sdb".to_owned(),
+            description: "Name: /dev/sdb".to_owned(),
+        }];
+        let mut selected_device = String::new();
+
+        select_unambiguous_usb_device(&mut selected_device, &single_stick);
+        assert_eq!(selected_device, "/dev/sdb");
+
+        let multiple_sticks = vec![
+            single_stick[0].clone(),
+            UsbStick {
+                path: "/dev/sdc".to_owned(),
+                description: "Name: /dev/sdc".to_owned(),
+            },
+        ];
+        selected_device.clear();
+        select_unambiguous_usb_device(&mut selected_device, &multiple_sticks);
+        assert!(selected_device.is_empty());
+
+        selected_device = "/dev/sdc".to_owned();
+        select_unambiguous_usb_device(&mut selected_device, &single_stick);
+        assert_eq!(selected_device, "/dev/sdb");
     }
 
     #[test]

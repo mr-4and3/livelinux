@@ -383,7 +383,7 @@ For a complete ISO workflow, provide a valid source ISO and work directory, then
 
 ### USB tab
 
-Select **Refresh** to list detected USB block devices, then choose the target device. Refresh is read-only and does not request sudo; its script output appears in the USB tab terminal. A device currently assigned to a VM or claimed by another process is not available as a host block device until it is released. The GUI displays the Linux, encrypted, and unencrypted partition size fields in gigabytes. The available actions are:
+Select **Refresh** to list detected USB block devices, then choose the target device. If exactly one device is detected and no current selection is available, Refresh selects it automatically; with multiple devices, choose one explicitly. Refresh is read-only and does not request sudo; its script output appears in the USB tab terminal. A device currently assigned to a VM or claimed by another process is not available as a host block device until it is released. The GUI displays the Linux, encrypted, and unencrypted partition size fields in gigabytes. The available actions are:
 
 - **Make USB** — runs the USB creation workflow for the selected device.
 - **Update Linux** — updates the Linux partition on a Safe Stick.
