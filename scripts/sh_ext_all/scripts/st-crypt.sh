@@ -2,7 +2,7 @@
 
 usage() {
     echo "Usage: $0 [-d|--device <device>] [-m|--mapping <mapping>] [-p|--mountpoint <mountpoint>] [open|close]"
-    echo "  -d, --device       Specify the device to open (default: partition 2 of the live USB)"
+    echo "  -d, --device       Specify a whole disk or partition (default: partition 2 of the live USB)"
     echo "  -m, --mapping      Specify the mapping name (default: usbdata)"
     echo "  -p, --mountpoint   Specify the mount point (default: /mnt/usbdata)"
     echo "  open               Open the encrypted device"
@@ -80,7 +80,6 @@ main() {
         *)
             echo "Unknown positional argument: ${POSITIONAL[0]}"
             usage
-            exit 1
             ;;
     esac
 }
@@ -94,22 +93,129 @@ open() {
     if [[ -b "/dev/mapper/$MAPPING" ]]; then
         message "info" "[*] $MAPPING is already mapped in /dev/mapper/$MAPPING."
     else
-        prompt_for_password "$DEVICE" | sudo "$TCPLAY_BIN" -p -m "$MAPPING" -d "$DEVICE"
+        DEVICE="$(resolve_open_device "$DEVICE")" || return 1
+        if ! prompt_for_password "$DEVICE" | sudo "$TCPLAY_BIN" -p -m "$MAPPING" -d "$DEVICE"; then
+            message "error" "Failed to open encrypted device: $DEVICE"
+            return 1
+        fi
     fi
 
-    sudo mkdir -p "$MOUNTPOINT"
+    if ! sudo mkdir -p "$MOUNTPOINT"; then
+        message "error" "Failed to create mount point: $MOUNTPOINT"
+        return 1
+    fi
     
     if mountpoint -q "$MOUNTPOINT"; then
         message "info" "[*] $MOUNTPOINT is already mounted. Unmounting it safely first..."
         sudo umount "$MOUNTPOINT" || true
     fi
 
-    sudo mount -o rw,uid=0,gid=0,umask=0000 "/dev/mapper/$MAPPING" "$MOUNTPOINT"
-    sudo chmod 0777 "$MOUNTPOINT"
-    sudo chmod -R a+rwX "$MOUNTPOINT"
+    if ! sudo mount -o rw,uid=0,gid=0,umask=0000 "/dev/mapper/$MAPPING" "$MOUNTPOINT"; then
+        message "error" "Failed to mount encrypted device at: $MOUNTPOINT"
+        return 1
+    fi
+    if ! sudo chmod 0777 "$MOUNTPOINT" || ! sudo chmod -R a+rwX "$MOUNTPOINT"; then
+        message "error" "Encrypted device is mounted at $MOUNTPOINT, but its permissions could not be set."
+        return 1
+    fi
+
+    open_mountpoint_in_file_manager "$MOUNTPOINT"
    
     message "info" "Access via $MOUNTPOINT
 Everyone can now read and write to this mount."
+}
+
+resolve_open_device() {
+    local device="$1"
+    local device_type
+    local partition
+
+    if ! device_type="$(lsblk -dn -o TYPE "$device" 2>/dev/null)"; then
+        message "error" "Unable to determine device type: $device"
+        return 1
+    fi
+
+    if [[ "$device_type" != "disk" ]]; then
+        printf '%s\n' "$device"
+        return 0
+    fi
+
+    partition="$(lsblk -nrpo NAME,PARTN "$device" 2>/dev/null | awk '$2 == 2 { print $1; exit }')"
+    if [[ -z "$partition" ]]; then
+        message "error" "Encrypted data partition 2 not found on $device"
+        return 1
+    fi
+
+    printf '%s\n' "$partition"
+}
+
+open_mountpoint_in_file_manager() {
+    local mountpoint="$1"
+    local desktop_user="${SUDO_USER:-}"
+    local invoking_uid="${SUDO_UID:-}"
+    local desktop_uid
+    local desktop_home
+    local passwd_entry
+    local runtime_dir
+    local dbus_address
+    local xdg_open_bin
+    local -a desktop_env
+    local -a passwd_fields
+
+    if [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+        printf 'Encrypted data is mounted at %s; no graphical session is available.\n' "$mountpoint" >&2
+        return 0
+    fi
+    if [[ -z "$desktop_user" || "$desktop_user" == "root" || ! "$invoking_uid" =~ ^[0-9]+$ ]]; then
+        printf 'Encrypted data is mounted at %s; unable to identify the desktop user.\n' "$mountpoint" >&2
+        return 0
+    fi
+
+    if ! desktop_uid="$(id -u "$desktop_user" 2>/dev/null)" || [[ "$desktop_uid" != "$invoking_uid" ]]; then
+        printf 'Encrypted data is mounted at %s; desktop user identity could not be verified.\n' "$mountpoint" >&2
+        return 0
+    fi
+    if ! passwd_entry="$(getent passwd "$desktop_user")"; then
+        printf 'Encrypted data is mounted at %s; unable to look up the desktop user home directory.\n' "$mountpoint" >&2
+        return 0
+    fi
+    IFS=: read -r -a passwd_fields <<< "$passwd_entry"
+    desktop_home="${passwd_fields[5]:-}"
+    if [[ -z "$desktop_home" ]]; then
+        printf 'Encrypted data is mounted at %s; desktop user home directory is unavailable.\n' "$mountpoint" >&2
+        return 0
+    fi
+
+    xdg_open_bin="$(command -v xdg-open)" || {
+        printf 'Encrypted data is mounted at %s; xdg-open is not installed.\n' "$mountpoint" >&2
+        return 0
+    }
+    if ! command -v runuser >/dev/null 2>&1; then
+        printf 'Encrypted data is mounted at %s; runuser is not installed.\n' "$mountpoint" >&2
+        return 0
+    fi
+
+    runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$desktop_uid}"
+    desktop_env=("HOME=$desktop_home")
+    [[ -n "${DISPLAY:-}" ]] && desktop_env+=("DISPLAY=$DISPLAY")
+    [[ -n "${WAYLAND_DISPLAY:-}" ]] && desktop_env+=("WAYLAND_DISPLAY=$WAYLAND_DISPLAY")
+    [[ -n "${XAUTHORITY:-}" ]] && desktop_env+=("XAUTHORITY=$XAUTHORITY")
+    [[ -n "${XDG_CURRENT_DESKTOP:-}" ]] && desktop_env+=("XDG_CURRENT_DESKTOP=$XDG_CURRENT_DESKTOP")
+    [[ -n "${XDG_SESSION_TYPE:-}" ]] && desktop_env+=("XDG_SESSION_TYPE=$XDG_SESSION_TYPE")
+    [[ -d "$runtime_dir" ]] && desktop_env+=("XDG_RUNTIME_DIR=$runtime_dir")
+
+    dbus_address="${DBUS_SESSION_BUS_ADDRESS:-}"
+    if [[ -z "$dbus_address" && -S "$runtime_dir/bus" ]]; then
+        dbus_address="unix:path=$runtime_dir/bus"
+    fi
+    [[ -n "$dbus_address" ]] && desktop_env+=("DBUS_SESSION_BUS_ADDRESS=$dbus_address")
+
+    if ! runuser -u "$desktop_user" -- env "${desktop_env[@]}" "$xdg_open_bin" "$mountpoint" >/dev/null 2>&1; then
+        printf 'Encrypted data is mounted at %s, but the file manager could not be opened.\n' "$mountpoint" >&2
+        return 0
+    fi
+
+    printf 'Opened %s in the default file manager.\n' "$mountpoint"
 }
 
 close() {
@@ -315,5 +421,6 @@ message() {
     fi
 }
 
-# Call the main function with all script arguments
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

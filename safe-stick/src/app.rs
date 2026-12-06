@@ -21,6 +21,27 @@ struct PendingUsbRefresh {
     capture_path: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+enum CryptAction {
+    Open,
+    Close,
+}
+
+impl CryptAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Close => "close",
+        }
+    }
+}
+
+struct PendingCryptAction {
+    terminal_id: u64,
+    device: String,
+    action: CryptAction,
+}
+
 struct ConsoleState {
     active: bool,
     active_function: Option<String>,
@@ -85,6 +106,7 @@ pub struct ShellGuiApp {
     terminal_sessions: Vec<TerminalSession>,
     selected_terminal_id: Option<u64>,
     pending_usb_refresh: Option<PendingUsbRefresh>,
+    pending_crypt_action: Option<PendingCryptAction>,
     command_log: Vec<String>,
 
     // Infos states
@@ -144,6 +166,7 @@ impl ShellGuiApp {
             terminal_sessions: Vec::new(),
             selected_terminal_id: None,
             pending_usb_refresh: None,
+            pending_crypt_action: None,
             command_log: Vec::new(),
 
             path_to_iso_info: String::new(),
@@ -232,8 +255,43 @@ impl ShellGuiApp {
         }
     }
 
+    fn complete_crypt_action(&mut self) {
+        let Some(pending) = self.pending_crypt_action.as_ref() else {
+            return;
+        };
+        let active = match self.console.lock() {
+            Ok(console) => {
+                console.active && console.active_terminal_id == Some(pending.terminal_id)
+            }
+            Err(error) => {
+                eprintln!("Failed to read encrypted-volume action state: {error}");
+                return;
+            }
+        };
+        if active {
+            return;
+        }
+
+        let Some(pending) = self.pending_crypt_action.take() else {
+            return;
+        };
+        let status_result = self.script_manager.is_crypt_open(&pending.device);
+        match update_crypt_open_from_probe(&mut self.is_crypt_open, status_result) {
+            Ok(actual_status) => self.update_crypt_open_status(actual_status),
+            Err(error) => {
+                let message = format!(
+                    "Failed to verify encrypted-volume state after {}: {error}",
+                    pending.action.label()
+                );
+                self.usb_device_info = message.clone();
+                self.append_output(&format!("\r\n{message}\r\n"));
+            }
+        }
+    }
+
     fn check_selected_usb_stick(&mut self) {
         self.is_safe_stick = false;
+        self.is_crypt_open = false;
         self.usb_device_info.clear();
         if self.usb_device.is_empty() || self.usb_device == KEY_NONE {
             self.usb_device_info =
@@ -250,24 +308,15 @@ impl ShellGuiApp {
         match self.script_manager.is_safe_stick(&self.usb_device) {
             Ok(true) => {
                 self.is_safe_stick = true;
-                self.is_crypt_open = match self.script_manager.is_crypt_open(&self.usb_device) {
-                    Ok(is_open) => is_open,
+                match self.script_manager.is_crypt_open(&self.usb_device) {
+                    Ok(is_open) => self.update_crypt_open_status(is_open),
                     Err(error) => {
                         eprintln!("Error checking encrypted partition status: {error}");
-                        false
+                        self.usb_device_info = format!(
+                            "Selected USB device is a Safe Stick, but checking whether its encrypted partition is open failed: {error}"
+                        );
                     }
-                };
-                self.usb_device_info = match self.script_manager.is_crypt_open(&self.usb_device) {
-                    Ok(true) => "Selected USB device is a Safe Stick. Encrypted partition is open."
-                        .to_string(),
-                    Ok(false) => {
-                        "Selected USB device is a Safe Stick. Encrypted partition is not open."
-                            .to_string()
-                    }
-                    Err(error) => format!(
-                        "Selected USB device is a Safe Stick, but checking whether its encrypted partition is open failed: {error}"
-                    ),
-                };
+                }
             }
             Ok(false) => {
                 self.usb_device_info = "Selected USB device is not a Safe Stick.".to_string();
@@ -276,6 +325,21 @@ impl ShellGuiApp {
                 self.usb_device_info = format!("Safe Stick check failed: {error}");
             }
         }
+    }
+
+    fn update_crypt_open_status(&mut self, actual_status: bool) {
+        self.is_crypt_open = actual_status;
+        self.usb_device_info = if self.is_safe_stick {
+            if actual_status {
+                "Selected USB device is a Safe Stick. Encrypted partition is open.".to_string()
+            } else {
+                "Selected USB device is a Safe Stick. Encrypted partition is not open.".to_string()
+            }
+        } else if actual_status {
+            "Encrypted volume is open.".to_string()
+        } else {
+            "Encrypted volume is closed.".to_string()
+        };
     }
 
     fn reload_settings_from_config(&mut self) {
@@ -388,7 +452,7 @@ impl ShellGuiApp {
 
     // Run a command in the terminal backend and track its process exit event.
     fn run_command_builder(&mut self, ctx: &egui::Context, command: CommandBuilder, display: &str) {
-        self.run_command_builder_inner(ctx, command, display, None);
+        self.run_command_builder_inner(ctx, command, display, None, None);
     }
 
     fn run_usb_refresh_command(
@@ -398,7 +462,8 @@ impl ShellGuiApp {
         display: &str,
         capture_path: PathBuf,
     ) {
-        if !self.run_command_builder_inner(ctx, command, display, Some(capture_path.clone())) {
+        if !self.run_command_builder_inner(ctx, command, display, Some(capture_path.clone()), None)
+        {
             self.usb_device_info =
                 "Failed to start USB refresh; see the terminal output.".to_string();
             if let Err(error) = std::fs::remove_file(&capture_path) {
@@ -412,12 +477,30 @@ impl ShellGuiApp {
         }
     }
 
+    fn run_crypt_command(
+        &mut self,
+        ctx: &egui::Context,
+        command: CommandBuilder,
+        display: &str,
+        action: CryptAction,
+        device: &str,
+    ) -> bool {
+        self.run_command_builder_inner(
+            ctx,
+            command,
+            display,
+            None,
+            Some((action, device.to_owned())),
+        )
+    }
+
     fn run_command_builder_inner(
         &mut self,
         ctx: &egui::Context,
         command: CommandBuilder,
         display: &str,
         usb_capture_path: Option<PathBuf>,
+        crypt_action: Option<(CryptAction, String)>,
     ) -> bool {
         let settings = match backend_settings_from_command(command) {
             Ok(settings) => settings,
@@ -484,6 +567,13 @@ impl ShellGuiApp {
             self.pending_usb_refresh = Some(PendingUsbRefresh {
                 terminal_id,
                 capture_path,
+            });
+        }
+        if let Some((action, device)) = crypt_action {
+            self.pending_crypt_action = Some(PendingCryptAction {
+                terminal_id,
+                device,
+                action,
             });
         }
 
@@ -1044,13 +1134,11 @@ impl ShellGuiApp {
             return Err(self.open_crypted_volume_info.clone());
         }
 
+        let device = self.usb_device.clone();
         let mut args = Vec::new();
 
-        if !self.usb_device.is_empty() {
-            args.extend([
-                "--usb-device".to_owned(),
-                self.usb_device.clone(),
-            ]);
+        if !device.is_empty() {
+            args.extend(["--usb-device".to_owned(), device.clone()]);
         }
 
         args.push("open".to_owned());
@@ -1060,9 +1148,14 @@ impl ShellGuiApp {
             .collect::<Vec<_>>()
             .join(" ");
 
-        match self.script_manager.prepare_command("sh_ext_all/scripts/st-crypt.sh", &args) {
+        match self
+            .script_manager
+            .prepare_command("sh_ext_all/scripts/st-crypt.sh", &args)
+        {
             Ok(command) => {
-                self.run_command_builder(ctx, command, &display);
+                if !self.run_crypt_command(ctx, command, &display, CryptAction::Open, &device) {
+                    return Err("Failed to start opening the encrypted volume.".to_string());
+                }
             }
             Err(error) => {
                 return Err(format!("Failed to open encrypted volume: {error}"));
@@ -1095,13 +1188,11 @@ impl ShellGuiApp {
             return Err(self.close_crypted_volume_info.clone());
         }
 
+        let device = self.usb_device.clone();
         let mut args = Vec::new();
 
-        if !self.usb_device.is_empty() {
-            args.extend([
-                "--usb-device".to_owned(),
-                self.usb_device.clone(),
-            ]);
+        if !device.is_empty() {
+            args.extend(["--usb-device".to_owned(), device.clone()]);
         }
 
         args.push("close".to_owned());
@@ -1111,9 +1202,14 @@ impl ShellGuiApp {
             .collect::<Vec<_>>()
             .join(" ");
 
-        match self.script_manager.prepare_command("sh_ext_all/scripts/st-crypt.sh", &args) {
+        match self
+            .script_manager
+            .prepare_command("sh_ext_all/scripts/st-crypt.sh", &args)
+        {
             Ok(command) => {
-                self.run_command_builder(ctx, command, &display);
+                if !self.run_crypt_command(ctx, command, &display, CryptAction::Close, &device) {
+                    return Err("Failed to start closing the encrypted volume.".to_string());
+                }
             }
             Err(error) => {
                 return Err(format!("Failed to close encrypted volume: {error}"));
@@ -1227,6 +1323,7 @@ impl eframe::App for ShellGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let (process_active, active_function) = self.process_status();
         self.complete_usb_refresh();
+        self.complete_crypt_action();
 
         if matches!(self.current_tab, TopTab::About | TopTab::Log) {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1767,6 +1864,19 @@ fn is_usb_device_detected(device: &str, sticks: &[UsbStick]) -> bool {
     sticks.iter().any(|stick| stick.path == device)
 }
 
+fn update_crypt_open_from_probe(
+    current_status: &mut bool,
+    probe: std::io::Result<bool>,
+) -> Result<bool, std::io::Error> {
+    match probe {
+        Ok(actual_status) => {
+            *current_status = actual_status;
+            Ok(actual_status)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn select_unambiguous_usb_device(device: &mut String, sticks: &[UsbStick]) {
     if !is_usb_device_detected(device, sticks)
         && let [stick] = sticks
@@ -1918,6 +2028,28 @@ mod tests {
         assert!(is_usb_device_detected("/dev/sdb", &sticks));
         assert!(!is_usb_device_detected("/dev/sdc", &sticks));
         assert!(!is_usb_device_detected("/dev/sdb", &[]));
+    }
+
+    #[test]
+    fn crypt_state_changes_only_when_the_status_probe_succeeds() {
+        let mut is_open = false;
+        assert!(matches!(
+            update_crypt_open_from_probe(&mut is_open, Ok(true)),
+            Ok(true)
+        ));
+        assert!(is_open);
+
+        assert!(
+            update_crypt_open_from_probe(&mut is_open, Err(std::io::Error::other("probe failed")))
+                .is_err()
+        );
+        assert!(is_open);
+
+        assert!(matches!(
+            update_crypt_open_from_probe(&mut is_open, Ok(false)),
+            Ok(false)
+        ));
+        assert!(!is_open);
     }
 
     #[test]

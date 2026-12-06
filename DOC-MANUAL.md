@@ -116,6 +116,10 @@ After login use the `open_crypt` starter or open the terminal and type in
 st-crypt.sh open
 ```
 
+After the encrypted partition is mounted at `/mnt/usbdata`, its directory opens
+in the default file manager when a graphical desktop session is available.
+Without a graphical session, the script reports the mount path instead.
+
 ## Close encrypted partion
 After login use the `close_crypt` starter or open the terminal and type in
 
