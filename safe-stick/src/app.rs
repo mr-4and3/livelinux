@@ -16,6 +16,11 @@ struct TerminalSession {
     backend: TerminalBackend,
 }
 
+struct PendingUsbRefresh {
+    terminal_id: u64,
+    capture_path: PathBuf,
+}
+
 struct ConsoleState {
     active: bool,
     active_function: Option<String>,
@@ -79,6 +84,7 @@ pub struct ShellGuiApp {
     console: Arc<Mutex<ConsoleState>>,
     terminal_sessions: Vec<TerminalSession>,
     selected_terminal_id: Option<u64>,
+    pending_usb_refresh: Option<PendingUsbRefresh>,
     command_log: Vec<String>,
 
     // Infos states
@@ -137,6 +143,7 @@ impl ShellGuiApp {
             console: Arc::new(Mutex::new(ConsoleState::default())),
             terminal_sessions: Vec::new(),
             selected_terminal_id: None,
+            pending_usb_refresh: None,
             command_log: Vec::new(),
 
             path_to_iso_info: String::new(),
@@ -165,23 +172,63 @@ impl ShellGuiApp {
         app
     }
 
-    fn refresh_usb_sticks(&mut self) {
-        self.log_command("st-usb.sh list-sticks");
-        match self.script_manager.list_usb_sticks() {
-            Ok(sticks) => {
-                self.usb_device_info = if sticks.is_empty() {
-                    "No USB sticks found.".to_string()
-                } else {
-                    String::new()
-                };
-                self.usb_sticks = sticks;
+    fn refresh_usb_sticks(&mut self, ctx: &egui::Context) {
+        const DISPLAY: &str = "st-usb.sh list-sticks";
+        let (command, capture_path) = match self.script_manager.prepare_usb_stick_list_command() {
+            Ok(command) => command,
+            Err(error) => {
+                self.usb_device_info = format!("Failed to prepare USB refresh: {error}");
+                self.append_output(&format!("\r\n{}\r\n", self.usb_device_info));
+                return;
+            }
+        };
+        self.usb_sticks.clear();
+        self.is_safe_stick = false;
+        self.is_crypt_open = false;
+        self.usb_device_info = "Refreshing USB devices...".to_string();
+        self.run_usb_refresh_command(ctx, command, DISPLAY, capture_path);
+    }
+
+    fn complete_usb_refresh(&mut self) {
+        let Some(pending) = self.pending_usb_refresh.as_ref() else {
+            return;
+        };
+        let active = match self.console.lock() {
+            Ok(console) => {
+                console.active && console.active_terminal_id == Some(pending.terminal_id)
             }
             Err(error) => {
-                self.usb_device_info = format!("Failed to list USB sticks: {error}");
+                eprintln!("Failed to read USB refresh state: {error}");
+                return;
+            }
+        };
+        if active {
+            return;
+        }
+
+        let Some(pending) = self.pending_usb_refresh.take() else {
+            return;
+        };
+        match self
+            .script_manager
+            .read_usb_stick_list_capture(&pending.capture_path)
+        {
+            Ok(sticks) => {
+                self.usb_sticks = sticks;
+                if self.usb_sticks.is_empty() {
+                    self.usb_device_info = "No USB block devices found. Check the terminal output; a device attached to a VM or claimed by another process is not available to the host."
+                        .to_string();
+                } else {
+                    self.check_selected_usb_stick();
+                }
+            }
+            Err(error) => {
                 self.usb_sticks.clear();
+                self.is_safe_stick = false;
+                self.is_crypt_open = false;
+                self.usb_device_info = format!("Failed to list USB sticks: {error}");
             }
         }
-        self.check_selected_usb_stick();
     }
 
     fn check_selected_usb_stick(&mut self) {
@@ -340,13 +387,44 @@ impl ShellGuiApp {
 
     // Run a command in the terminal backend and track its process exit event.
     fn run_command_builder(&mut self, ctx: &egui::Context, command: CommandBuilder, display: &str) {
+        self.run_command_builder_inner(ctx, command, display, None);
+    }
+
+    fn run_usb_refresh_command(
+        &mut self,
+        ctx: &egui::Context,
+        command: CommandBuilder,
+        display: &str,
+        capture_path: PathBuf,
+    ) {
+        if !self.run_command_builder_inner(ctx, command, display, Some(capture_path.clone())) {
+            self.usb_device_info =
+                "Failed to start USB refresh; see the terminal output.".to_string();
+            if let Err(error) = std::fs::remove_file(&capture_path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "Failed to remove USB listing capture {}: {error}",
+                        capture_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    fn run_command_builder_inner(
+        &mut self,
+        ctx: &egui::Context,
+        command: CommandBuilder,
+        display: &str,
+        usb_capture_path: Option<PathBuf>,
+    ) -> bool {
         let settings = match backend_settings_from_command(command) {
             Ok(settings) => settings,
             Err(error) => {
                 self.append_output(&format!(
                     "\r\nFailed to prepare terminal command: {error}\r\n"
                 ));
-                return;
+                return false;
             }
         };
         let terminal_id = NEXT_TERMINAL_ID.fetch_add(1, Ordering::Relaxed);
@@ -358,11 +436,11 @@ impl ShellGuiApp {
             }
             Ok(_) => {
                 self.append_output("\r\nA process is already running.\r\n");
-                return;
+                return false;
             }
             Err(error) => {
                 eprintln!("Failed to lock console: {error}");
-                return;
+                return false;
             }
         }
 
@@ -373,11 +451,9 @@ impl ShellGuiApp {
                     Ok(mut console) => {
                         console.notice = format!("\r\nFailed to start command: {error}\r\n");
                     }
-                    Err(lock_error) => {
-                        eprintln!("Failed to update terminal state: {lock_error}");
-                    }
+                    Err(lock_error) => eprintln!("Failed to update terminal state: {lock_error}"),
                 }
-                return;
+                return false;
             }
         };
 
@@ -391,7 +467,7 @@ impl ShellGuiApp {
             }
             Err(error) => {
                 eprintln!("Failed to update process state: {error}");
-                return;
+                return false;
             }
         }
         self.terminal_sessions.push(TerminalSession {
@@ -402,6 +478,12 @@ impl ShellGuiApp {
         self.selected_terminal_id = Some(terminal_id);
         if self.terminal_sessions.len() > MAX_TERMINAL_SESSIONS {
             self.terminal_sessions.remove(0);
+        }
+        if let Some(capture_path) = usb_capture_path {
+            self.pending_usb_refresh = Some(PendingUsbRefresh {
+                terminal_id,
+                capture_path,
+            });
         }
 
         let console = Arc::clone(&self.console);
@@ -449,6 +531,7 @@ impl ShellGuiApp {
                 }
             }
         });
+        true
     }
 }
 
@@ -1142,6 +1225,7 @@ impl eframe::App for ShellGuiApp {
     // Update the GUI, handling user interactions and rendering the appropriate content based on the current tab
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let (process_active, active_function) = self.process_status();
+        self.complete_usb_refresh();
 
         if matches!(self.current_tab, TopTab::About | TopTab::Log) {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -1445,7 +1529,7 @@ impl eframe::App for ShellGuiApp {
                                             self.check_selected_usb_stick();
                                         }
                                         if ui.button("Refresh").clicked() {
-                                            self.refresh_usb_sticks();
+                                            self.refresh_usb_sticks(ctx);
                                         }
                                     });
                                     ui.end_row();

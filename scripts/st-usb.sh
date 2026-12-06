@@ -68,7 +68,7 @@ Options:
 
 Commands (default: all):
   system_check                 Check required commands
-  list_sticks                  List disks and ask for a target
+  list-sticks                  List disks and ask for a target
   parted                       Create partions of the usb stick
   format                       Erase signatures and create a GPT
   update-linux                 Replace only partition 1; keep partition 2

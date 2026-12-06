@@ -47,38 +47,44 @@ impl EmbeddedScriptManager {
         })
     }
 
-    pub fn list_usb_sticks(&self) -> io::Result<Vec<UsbStick>> {
-        let script = self.temp_dir.join("st-usb.sh");
-        let output = Command::new("bash")
-            .arg(script)
-            .arg("list-sticks")
-            .current_dir(&self.project_dir)
-            .output()?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    pub fn prepare_usb_stick_list_command(&self) -> io::Result<(CommandBuilder, PathBuf)> {
+        let script = self.embedded_script("st-usb.sh")?;
+        let capture_path = self.temp_dir.join(format!(
+            "usb-stick-list-{}.txt",
+            NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut command = CommandBuilder::new("bash");
+        command.args([
+            "-o",
+            "pipefail",
+            "-c",
+            "bash \"$1\" list-sticks 2>&1 | tee \"$2\"",
+            "safe-stick-usb-list",
+        ]);
+        command.arg(script);
+        command.arg(&capture_path);
+        command.cwd(&self.project_dir);
+        Ok((command, capture_path))
+    }
 
-        if !output.status.success() && stdout.contains("No USB sticks found.") {
-            return Ok(Vec::new());
-        }
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let message = if stderr.trim().is_empty() {
-                stdout.trim()
-            } else {
-                stderr.trim()
-            };
-            return Err(io::Error::other(format!(
-                "st-usb.sh list-sticks failed: {message}"
-            )));
-        }
-
-        let sticks = parse_usb_sticks(&stdout)?;
-        if sticks.is_empty() && stdout.contains("Available USB sticks:") {
+    pub fn read_usb_stick_list_capture(&self, capture_path: &Path) -> io::Result<Vec<UsbStick>> {
+        if capture_path.parent() != Some(self.temp_dir.as_path()) {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "st-usb.sh list-sticks returned an unrecognized device list",
+                io::ErrorKind::InvalidInput,
+                "USB listing capture must be inside the embedded script directory",
             ));
         }
-        Ok(sticks)
+
+        let output = std::fs::read_to_string(capture_path);
+        if let Err(error) = std::fs::remove_file(capture_path) {
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!(
+                    "Failed to remove USB listing capture {}: {error}",
+                    capture_path.display()
+                );
+            }
+        }
+        parse_usb_sticks(&output?)
     }
 
     pub fn is_safe_stick(&self, device: &str) -> io::Result<bool> {
@@ -148,6 +154,23 @@ impl EmbeddedScriptManager {
         entry_script_path: &str,
         args: &[String],
     ) -> io::Result<CommandBuilder> {
+        let entry_script = self.embedded_script(entry_script_path)?;
+        let use_sudo = !nix::unistd::geteuid().is_root();
+        let mut command = if use_sudo {
+            CommandBuilder::new("sudo")
+        } else {
+            CommandBuilder::new("bash")
+        };
+        if use_sudo {
+            command.arg("bash");
+        }
+        command.arg(entry_script);
+        command.args(args);
+        command.cwd(&self.project_dir);
+        Ok(command)
+    }
+
+    fn embedded_script(&self, entry_script_path: &str) -> io::Result<PathBuf> {
         let relative_path = Path::new(entry_script_path);
         validate_relative_path(relative_path)?;
         let entry_script = self.temp_dir.join(relative_path);
@@ -157,19 +180,7 @@ impl EmbeddedScriptManager {
                 format!("Embedded script not found: {}", relative_path.display()),
             ));
         }
-
-        let mut command = if nix::unistd::geteuid().is_root() {
-            CommandBuilder::new("bash")
-        } else {
-            CommandBuilder::new("sudo")
-        };
-        if !nix::unistd::geteuid().is_root() {
-            command.arg("bash");
-        }
-        command.arg(entry_script);
-        command.args(args);
-        command.cwd(&self.project_dir);
-        Ok(command)
+        Ok(entry_script)
     }
 }
 
@@ -296,6 +307,22 @@ fn parse_usb_sticks(output: &str) -> io::Result<Vec<UsbStick>> {
             path: path.to_owned(),
             description: description.to_owned(),
         });
+    }
+    if sticks.is_empty()
+        && output.lines().any(|line| {
+            matches!(
+                line.trim(),
+                "No USB sticks found." | "[!] No USB sticks found."
+            )
+        })
+    {
+        return Ok(sticks);
+    }
+    if sticks.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "st-usb.sh list-sticks did not report any recognized USB devices",
+        ));
     }
     Ok(sticks)
 }
@@ -451,9 +478,49 @@ mod tests {
     }
 
     #[test]
+    fn usb_listing_command_streams_and_captures_the_same_output() {
+        let manager = EmbeddedScriptManager::init().expect("initialize script manager");
+        let (command, capture_path) = manager
+            .prepare_usb_stick_list_command()
+            .expect("prepare unprivileged USB listing");
+        let argv = command
+            .get_argv()
+            .iter()
+            .map(|argument| argument.to_str().expect("UTF-8 argument"))
+            .collect::<Vec<_>>();
+
+        assert_eq!(argv[0], "bash");
+        assert!(argv.iter().any(|argument| argument.contains("tee")));
+        let mut process = std::process::Command::new(argv[0]);
+        process.args(&argv[1..]);
+        if let Some(working_directory) = command.get_cwd() {
+            process.current_dir(working_directory);
+        }
+        let output = process
+            .output()
+            .expect("run USB listing through the capture pipeline");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("Available USB sticks:") || stdout.contains("No USB sticks found."),
+            "unexpected USB listing output: {stdout}"
+        );
+        assert!(
+            output.status.success() || stdout.contains("No USB sticks found."),
+            "USB listing failed: {stdout}"
+        );
+
+        let parsed_from_stream = parse_usb_sticks(&stdout).expect("parse streamed listing");
+        let parsed_from_capture = manager
+            .read_usb_stick_list_capture(&capture_path)
+            .expect("parse captured listing");
+        assert_eq!(parsed_from_capture, parsed_from_stream);
+        assert!(!capture_path.exists());
+    }
+
+    #[test]
     fn parses_usb_stick_list_output() {
         let sticks = parse_usb_sticks(
-            "Available USB sticks:\n1. Name: /dev/sdb, Size: 16G, Model: Example, Transport: usb\n",
+            "$ st-usb.sh list-sticks\r\nAvailable USB sticks:\r\n1. Name: /dev/sdb, Size: 29,3G, Model: Example, Transport: usb\r\n[Process exited: 0]\r\n",
         )
         .expect("parse USB list");
 
@@ -461,15 +528,27 @@ mod tests {
             sticks,
             vec![UsbStick {
                 path: "/dev/sdb".to_owned(),
-                description: "Name: /dev/sdb, Size: 16G, Model: Example, Transport: usb".to_owned(),
+                description: "Name: /dev/sdb, Size: 29,3G, Model: Example, Transport: usb"
+                    .to_owned(),
             }]
         );
     }
 
     #[test]
     fn parses_empty_usb_stick_list() {
-        let sticks = parse_usb_sticks("No USB sticks found.\n").expect("parse empty USB list");
+        let sticks = parse_usb_sticks(
+            "[!] No USB sticks found.\r\nPlease insert a USB stick and rerun the script.\r\n[Process exited: 1]\r\n",
+        )
+        .expect("parse empty USB list");
 
         assert!(sticks.is_empty());
+    }
+
+    #[test]
+    fn rejects_unrecognized_nonempty_usb_stick_list() {
+        let error = parse_usb_sticks("Available USB sticks:\nunexpected output\n")
+            .expect_err("unrecognized device output should fail");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 }
