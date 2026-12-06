@@ -33,7 +33,7 @@ main() {
     ISO_PATH=""   # Pfad zum MX Linux ISO anpassen!
     use_iso=false
     DISK_IMG="mx-linux.qcow2"
-    DISK_SIZE="20G"
+    DISK_SIZE="60G"
     RAM="4G"
     CORES="4"
     SHARED_DIR="./shared"
