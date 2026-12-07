@@ -17,7 +17,7 @@ bundle_dir=$(mktemp -d)
 trap 'rm -rf "$app_dir" "$bundle_dir"' EXIT
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-/tmp/safe-stick-target}
-cargo build --manifest-path "$repo_root/safe-stick/Cargo.toml" --release
+cargo build --manifest-path "$repo_root/safe-stick/Cargo.toml" --release --locked
 binary="$CARGO_TARGET_DIR/release/safe-stick"
 
 mkdir -p \
